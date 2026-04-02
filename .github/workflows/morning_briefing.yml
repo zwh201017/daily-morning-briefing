@@ -2,7 +2,7 @@ name: Daily Morning Briefing
 
 on:
   schedule:
-    - cron: "0 1 * * *"
+    - cron: "0 1 * * *"  # Runs at 01:00 UTC = Beijing 09:00
   workflow_dispatch:
 
 jobs:
@@ -21,4 +21,5 @@ jobs:
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: python morning_briefing.py
