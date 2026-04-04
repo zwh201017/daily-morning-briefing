@@ -1,333 +1,222 @@
-#!/usr/bin/env python3
 """
-每日早报机器人 v2 - Claude AI 主编版
-数据源：Reuters / TechCrunch / The Verge / Ars Technica / VentureBeat + Google News AI专项
-编辑逻辑：Claude Haiku 担任AI主编，执行去重、分级、翻译、摘要
+Daily Morning Briefing · 每日科技简报
+云端版本 - 通过 RSS + Claude API 生成简报并推送 Telegram
 """
 
-import os, json, urllib.request, urllib.parse, xml.etree.ElementTree as ET
+import os
+import json
+import requests
+import feedparser
+import anthropic
 from datetime import datetime, timezone, timedelta
 
-TELEGRAM_TOKEN   = os.environ["TELEGRAM_TOKEN"]
-TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
-ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
-
-# ── 信源配置（Tier 1 = 最权威） ──────────────────────────────────────────
-SOURCES = [
-    # T1
-    {"name": "Reuters Technology", "url": "https://feeds.reuters.com/reuters/technologyNews", "tier": 1},
-    # T2
-    {"name": "TechCrunch",  "url": "https://techcrunch.com/feed/",                           "tier": 2},
-    {"name": "The Verge",   "url": "https://www.theverge.com/rss/index.xml",                 "tier": 2},
-    {"name": "Ars Technica","url": "https://feeds.arstechnica.com/arstechnica/technology-lab","tier": 2},
-    {"name": "VentureBeat", "url": "https://venturebeat.com/feed/",                          "tier": 2},
-    {"name": "Wired",       "url": "https://www.wired.com/feed/rss",                         "tier": 2},
+# ─────────────────────────────────────────
+# RSS 信源配置（tier: 1=一级, 2=二级, 3=三级）
+# ─────────────────────────────────────────
+RSS_SOURCES = [
+    # 一级信源
+    {"url": "https://feeds.bloomberg.com/technology/news.rss",          "name": "Bloomberg",     "tier": 1},
+    {"url": "https://feeds.reuters.com/reuters/technologyNews",          "name": "Reuters",       "tier": 1},
+    # 二级信源
+    {"url": "https://techcrunch.com/feed/",                              "name": "TechCrunch",    "tier": 2},
+    {"url": "https://www.theverge.com/rss/index.xml",                   "name": "The Verge",     "tier": 2},
+    {"url": "https://feeds.arstechnica.com/arstechnica/index",          "name": "Ars Technica",  "tier": 2},
+    {"url": "https://36kr.com/feed",                                     "name": "36氪",          "tier": 2},
+    # 三级信源
+    {"url": "https://news.ycombinator.com/rss",                         "name": "Hacker News",   "tier": 3},
 ]
 
-# Google News 补充AI专项（命中概率更高）
-AI_QUERIES = [
-    "OpenAI OR Anthropic OR Google DeepMind AI",
-    "artificial intelligence regulation policy",
-    "人工智能 大模型 发布",
-]
-
-EDITOR_SYSTEM_PROMPT = """你是一位资深的科技新闻编辑，擅长从海量信息中识别"一手信源"并评估"传播热度"。
-
-# 信源分级
-- T1（一级）: Reuters, Bloomberg, The Information, 晚点LatePost → 权重最高，直接推送
-- T2（二级）: TechCrunch, The Verge, Ars Technica, VentureBeat, Wired, 36氪, 界面新闻 → 多源交叉后推送
-- T3（三级）: 其他 → 仅作热度参考
-
-# 处理规则
-1. **去重**：同一事件只保留信源等级最高（或发布最早）的一条
-2. **真实性过滤**：剔除标题党、软文、无事实依据的猜测
-3. **价值判断**：优先选择 → 重大技术突破(AI SOTA)、大厂重磅并购、监管政策变动、现象级产品发布
-4. **分级**：
-   - 【紧急】Breaking：影响整个行业的重大新闻，需立即推送
-   - 【精选】Daily Focus：有深度、值得阅读，放入晚报
-   - 【忽略】Discard：重复信息、低质量、内容模糊
-
-# 输出要求（严格JSON，不要输出任何其他内容）
-{
-  "breaking": [
-    {"title": "中文标题（原创翻译，专业准确）", "summary": "一句话摘要不超过35字", "source": "来源名"}
-  ],
-  "daily_focus": [
-    {"title": "中文标题", "summary": "一句话摘要不超过35字", "source": "来源名"}
-  ]
-}
-
-约束：
-- breaking 最多 2 条，daily_focus 最多 4 条
-- 所有标题、摘要必须翻译为流畅中文，保留专业术语
-- 如果没有足够质量的 breaking 新闻，breaking 可以为空列表
-- 只输出 JSON，不要有任何解释或前言"""
+CST = timezone(timedelta(hours=8))
 
 
-# ── 抓取函数 ────────────────────────────────────────────────────────────
+# ─────────────────────────────────────────
+# Step 1: 抓取 RSS 新闻（过去 24 小时）
+# ─────────────────────────────────────────
+def fetch_news() -> list[dict]:
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
+    all_items = []
 
-def fetch_rss(source, max_items=10):
-    items = []
-    try:
-        req = urllib.request.Request(
-            source["url"],
-            headers={"User-Agent": "Mozilla/5.0 (compatible; NewsBot/2.0)"}
-        )
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            raw = resp.read()
-        root = ET.fromstring(raw)
-        NS = "{http://www.w3.org/2005/Atom}"
-        entries = root.findall(".//item") or root.findall(f".//{NS}entry")
-        for entry in entries[:max_items]:
-            title_el = entry.find("title") or entry.find(f"{NS}title")
-            link_el  = entry.find("link")  or entry.find(f"{NS}link")
-            desc_el  = (entry.find("description") or entry.find(f"{NS}summary")
-                        or entry.find(f"{NS}content"))
-            title = (title_el.text or "").strip() if title_el is not None else ""
-            link  = ""
-            if link_el is not None:
-                link = link_el.get("href", link_el.text or "").strip()
-            desc = ""
-            if desc_el is not None:
-                raw_desc = desc_el.text or ""
-                # 去除 HTML 标签（简单版）
-                import re
-                desc = re.sub(r"<[^>]+>", "", raw_desc).strip()[:300]
-            if title:
-                items.append({
-                    "title": title, "link": link, "desc": desc,
-                    "source": source["name"], "tier": source["tier"],
+    for source in RSS_SOURCES:
+        try:
+            feed = feedparser.parse(source["url"], request_headers={"User-Agent": "Mozilla/5.0"})
+            count = 0
+            for entry in feed.entries[:15]:
+                # 时间过滤
+                published_parsed = entry.get("published_parsed") or entry.get("updated_parsed")
+                if published_parsed:
+                    pub_dt = datetime(*published_parsed[:6], tzinfo=timezone.utc)
+                    if pub_dt < cutoff:
+                        continue
+
+                # 提取摘要（去除 HTML 标签）
+                summary = entry.get("summary", "") or entry.get("description", "")
+                summary = summary[:600].replace("<p>", "").replace("</p>", " ").replace("<br>", " ")
+
+                all_items.append({
+                    "title":     entry.get("title", "").strip(),
+                    "summary":   summary.strip(),
+                    "source":    source["name"],
+                    "tier":      source["tier"],
+                    "link":      entry.get("link", ""),
+                    "published": entry.get("published", "最近"),
                 })
-    except Exception as e:
-        print(f"  [WARN] {source['name']} 抓取失败: {e}")
-    return items
+                count += 1
+
+            print(f"  ✅ {source['name']}: {count} 条")
+        except Exception as e:
+            print(f"  ⚠️  {source['name']} 抓取失败: {e}")
+
+    return all_items
 
 
-def fetch_google_news(query, max_items=6):
-    items = []
-    try:
-        encoded = urllib.parse.quote(query)
-        url = f"https://news.google.com/rss/search?q={encoded}&hl=en-US&gl=US&ceid=US:en"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            root = ET.fromstring(resp.read())
-        TIER1 = ["reuters", "bloomberg", "the information", "latpost", "晚点"]
-        TIER2 = ["techcrunch", "the verge", "ars technica", "venturebeat",
-                 "wired", "36kr", "36氪", "界面", "mit technology"]
-        for item in root.findall(".//item")[:max_items]:
-            title = (item.findtext("title") or "").strip()
-            source_el = item.find("source")
-            src = (source_el.text or "Google News").strip() if source_el is not None else "Google News"
-            tier = 3
-            src_lower = src.lower()
-            if any(k in src_lower for k in TIER1):
-                tier = 1
-            elif any(k in src_lower for k in TIER2):
-                tier = 2
-            if title:
-                items.append({"title": title, "link": "", "desc": "",
-                              "source": src, "tier": tier})
-    except Exception as e:
-        print(f"  [WARN] Google News 抓取失败: {e}")
-    return items
+# ─────────────────────────────────────────
+# Step 2+3: 调用 Claude API 分析并生成简报
+# ─────────────────────────────────────────
+def generate_briefing(items: list[dict]) -> str:
+    client = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
 
-# ── Claude AI 主编 ───────────────────────────────────────────────────────
+    today = datetime.now(CST).strftime("%Y年%m月%d日")
+    items_json = json.dumps(items, ensure_ascii=False, indent=2)
 
-def call_claude_editor(news_list):
-    """调用 Claude Haiku 作为 AI 主编进行筛选"""
-    if not ANTHROPIC_API_KEY:
-        return None
+    prompt = f"""你是一位资深科技新闻编辑，擅长从海量信息中识别"一手信源"并评估"传播热度"。
+你具备优秀的翻译能力，请将所有外媒信息准确、地道地转化为中文，保留专业术语（如 LLM、SOTA、IPO 等）。
 
-    # 构建输入（最多传 50 条，避免 token 超限）
-    candidates = news_list[:50]
-    news_text = "\n".join([
-        f"[{i+1}] 标题: {n['title']}\n    来源: {n['source']} (T{n['tier']})\n    摘要: {n['desc'][:120] or '无'}"
-        for i, n in enumerate(candidates)
-    ])
+以下是从各大科技媒体 RSS 抓取的最新新闻（tier: 1=一级信源, 2=二级信源, 3=三级信源）：
 
-    payload = json.dumps({
-        "model": "claude-haiku-4-5-20251001",
-        "max_tokens": 1200,
-        "system": EDITOR_SYSTEM_PROMPT,
-        "messages": [{"role": "user", "content": f"请处理以下 {len(candidates)} 条新闻：\n\n{news_text}"}]
-    }).encode("utf-8")
+{items_json}
 
-    req = urllib.request.Request(
-        "https://api.anthropic.com/v1/messages",
-        data=payload,
-        headers={
-            "Content-Type": "application/json",
-            "x-api-key": ANTHROPIC_API_KEY,
-            "anthropic-version": "2023-06-01",
-        }
+═══ 信源权重 ═══
+• 一级（Bloomberg、Reuters、The Information、晚点LatePost）→ 直接推送
+• 二级（TechCrunch、The Verge、Ars Technica、36氪、界面新闻）→ 多源交叉后推送
+• 三级（Hacker News、Product Hunt）→ 仅热度参考
+
+═══ 处理规则（按顺序执行）═══
+1. 去重：同一事件只保留 tier 最低（权重最高）或发布最早的一条
+2. 真实性过滤：剔除标题党、软文、广告、无事实依据的猜测
+3. 价值优先：
+   - AI/ML 重大技术突破（模型发布、SOTA、重要研究）
+   - 重磅并购/融资（金额 >1亿美元）
+   - 监管政策变动（AI法规、反垄断、数据安全）
+   - 现象级产品发布或重大功能更新
+   - CEO 级别重要人事变动
+4. 内容模糊、无法核实、链接失效 → 归入【忽略】
+
+═══ 分级标准 ═══
+【紧急 Breaking】🔴：影响整个行业走向的重大新闻，每日 0-2 条
+【精选 Daily Focus】⭐：有深度值得阅读，每日 4-8 条
+【忽略 Discard】：不在输出中显示
+
+═══ 输出格式（直接给出可发送的纯文本）═══
+
+🌅 每日科技简报 · {today}
+
+━━━━━━━━━━━━━━━
+🔴 紧急 Breaking
+━━━━━━━━━━━━━━━
+[若无紧急新闻，写：今日暂无紧急新闻]
+
+[新闻标题（中文）]
+[2-3句摘要：发生了什么 + 为什么重要，包含关键数据]
+📰 来源：[媒体名] · [时间]
+
+━━━━━━━━━━━━━━━
+⭐ 精选 Daily Focus
+━━━━━━━━━━━━━━━
+
+1. [新闻标题（中文）]
+[1-2句摘要，突出新闻价值]
+📰 [媒体名]
+
+2. [新闻标题（中文）]
+[1-2句摘要]
+📰 [媒体名]
+
+[最多8条]
+
+━━━━━━━━━━━━━━━
+📊 今日：紧急X条 | 精选X条 | 过滤X条
+🤖 Claude AI 编辑整理
+
+注意：所有外文必须翻译为流畅中文；摘要要有实质内容，不做空洞表述。"""
+
+    response = client.messages.create(
+        model="claude-3-5-haiku-20241022",
+        max_tokens=3000,
+        messages=[{"role": "user", "content": prompt}],
     )
-    try:
-        with urllib.request.urlopen(req, timeout=40) as resp:
-            result = json.loads(resp.read())
-        raw = result["content"][0]["text"].strip()
-        start, end = raw.find("{"), raw.rfind("}") + 1
-        return json.loads(raw[start:end])
-    except Exception as e:
-        print(f"  [WARN] Claude API 失败: {e}")
-        return None
+
+    return response.content[0].text
 
 
-def fallback_filter(news_list):
-    """降级：基于关键词评分（无 Claude API 时使用）"""
-    HIGH_KW = [
-        "gpt", "claude", "gemini", "openai", "anthropic", "deepmind", "llm",
-        "acqui", "merger", "billion", "regulation", "ban", "lawsuit",
-        "sota", "breakthrough", "open source", "launch", "release",
-        "大模型", "并购", "监管", "禁令", "发布", "开源", "突破", "收购"
-    ]
-    seen, result = set(), {"breaking": [], "daily_focus": []}
-    for n in sorted(news_list, key=lambda x: x["tier"]):
-        key = n["title"].lower()[:35]
-        if key in seen:
-            continue
-        seen.add(key)
-        score = (3 - n["tier"]) * 3
-        for kw in HIGH_KW:
-            if kw in n["title"].lower():
-                score += 2
-        item = {"title": n["title"][:65], "summary": n["desc"][:60] or "详见原文", "source": n["source"]}
-        if score >= 7 and len(result["breaking"]) < 2:
-            result["breaking"].append(item)
-        elif len(result["daily_focus"]) < 4:
-            result["daily_focus"].append(item)
-    return result
+# ─────────────────────────────────────────
+# Step 4: 发送到 Telegram（自动分段）
+# ─────────────────────────────────────────
+def send_telegram(message: str, bot_token: str, chat_id: str) -> bool:
+    MAX_LEN = 3800
+    api_url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
 
-# ── 加密行情 ─────────────────────────────────────────────────────────────
-
-def fetch_crypto():
-    try:
-        req = urllib.request.Request(
-            "https://api.coingecko.com/api/v3/simple/price"
-            "?ids=bitcoin,ethereum&vs_currencies=usd&include_24hr_change=true",
-            headers={"User-Agent": "Mozilla/5.0"}
+    def send_chunk(text: str) -> bool:
+        resp = requests.post(
+            api_url,
+            json={"chat_id": chat_id, "text": text, "disable_web_page_preview": True},
+            timeout=20,
         )
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            d = json.loads(resp.read())
-        btc, eth = d.get("bitcoin", {}), d.get("ethereum", {})
-        return {
-            "btc_price": btc.get("usd", 0), "btc_change": btc.get("usd_24h_change", 0),
-            "eth_price": eth.get("usd", 0), "eth_change": eth.get("usd_24h_change", 0),
-        }
-    except Exception as e:
-        print(f"  [WARN] 加密行情失败: {e}")
-        return None
+        result = resp.json()
+        if not result.get("ok"):
+            print(f"  ❌ Telegram 错误: {result.get('description')}")
+        return result.get("ok", False)
+
+    if len(message) <= MAX_LEN:
+        return send_chunk(message)
+
+    # 按行拆分
+    chunks, current = [], ""
+    for line in message.split("\n"):
+        if len(current) + len(line) + 1 > MAX_LEN:
+            if current:
+                chunks.append(current.rstrip())
+            current = line + "\n"
+        else:
+            current += line + "\n"
+    if current:
+        chunks.append(current.rstrip())
+
+    success = True
+    for i, chunk in enumerate(chunks):
+        ok = send_chunk(chunk)
+        print(f"  {'✅' if ok else '❌'} 第 {i+1}/{len(chunks)} 段发送{'成功' if ok else '失败'}")
+        success = success and ok
+
+    return success
 
 
-def fetch_fng():
-    try:
-        req = urllib.request.Request("https://api.alternative.me/fng/?limit=1",
-                                     headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            d = json.loads(resp.read())
-        e = d["data"][0]
-        return f"{e['value']} · {e['value_classification']}"
-    except:
-        return "N/A"
-
-
-def fc(pct):
-    return f"{'+'if pct>=0 else ''}{pct:.2f}% {'📈'if pct>=0 else '📉'}"
-
-def fp(p):
-    return f"{p:,.0f}" if p >= 1000 else f"{p:,.2f}"
-
-
-# ── 组装消息 ─────────────────────────────────────────────────────────────
-
-def build_message(editorial, crypto, fng):
-    tz_cn = timezone(timedelta(hours=8))
-    now   = datetime.now(tz_cn)
-    date_str = now.strftime("%m月%d日")
-    time_str = now.strftime("%H:%M")
-
-    breaking    = editorial.get("breaking", [])
-    daily_focus = editorial.get("daily_focus", [])
-    mode = "有Claude AI主编" if ANTHROPIC_API_KEY else "降级模式（无AI主编）"
-
-    msg = f"🌅 *每日早报* · {date_str}\n\n"
-
-    if breaking:
-        msg += "━━━━━━━━━━━━━━━\n🚨 *紧急 · Breaking*\n━━━━━━━━━━━━━━━\n\n"
-        for item in breaking:
-            msg += f"🔴 *{item['title']}*\n{item['summary']}\n📰 来源：{item['source']}\n\n"
-
-    if daily_focus:
-        msg += "━━━━━━━━━━━━━━━\n🤖 *精选 · AI 科技*\n━━━━━━━━━━━━━━━\n\n"
-        emojis = ["1️⃣", "2️⃣", "3️⃣", "4️⃣"]
-        for i, item in enumerate(daily_focus[:4]):
-            emoji = emojis[i] if i < len(emojis) else "▪️"
-            msg += f"{emoji} {item['title']}\n{item['summary']}\n📰 来源：{item['source']}\n\n"
-
-    msg += "━━━━━━━━━━━━━━━\n💰 *加密货币行情*\n━━━━━━━━━━━━━━━\n\n"
-    if crypto:
-        msg += f"₿ BTC　${fp(crypto['btc_price'])}　{fc(crypto['btc_change'])}\n"
-        msg += f"Ξ ETH　${fp(crypto['eth_price'])}　{fc(crypto['eth_change'])}\n\n"
-        msg += f"📊 恐惧贪婪指数：{fng}\n\n"
-    else:
-        msg += "⚠️ 行情数据获取失败\n\n"
-
-    msg += f"━━━━━━━━━━━━━━━\n⏰ {time_str} · {mode}"
-    return msg
-
-
-def send_telegram(text):
-    url     = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-    payload = json.dumps({"chat_id": TELEGRAM_CHAT_ID, "text": text,
-                          "parse_mode": "Markdown"}).encode("utf-8")
-    req = urllib.request.Request(url, data=payload,
-                                 headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        return json.loads(resp.read())
-
-
-# ── 主流程 ───────────────────────────────────────────────────────────────
-
+# ─────────────────────────────────────────
+# 主流程
+# ─────────────────────────────────────────
 def main():
-    print("=" * 50)
-    print("📡 第一步：多源抓取新闻")
-    all_news = []
-    for source in SOURCES:
-        items = fetch_rss(source, max_items=10)
-        print(f"  ✓ {source['name']}: {len(items)} 条")
-        all_news.extend(items)
+    print(f"\n{'='*50}")
+    print(f"🌅 每日科技简报启动 · {datetime.now(CST).strftime('%Y-%m-%d %H:%M CST')}")
+    print(f"{'='*50}\n")
 
-    for query in AI_QUERIES:
-        items = fetch_google_news(query, max_items=6)
-        print(f"  ✓ Google News [{query[:30]}]: {len(items)} 条")
-        all_news.extend(items)
+    bot_token = os.environ["TELEGRAM_BOT_TOKEN"]
+    chat_id   = os.environ["TELEGRAM_CHAT_ID"]
 
-    print(f"  → 共抓取 {len(all_news)} 条原始新闻")
+    print("📡 Step 1: 抓取 RSS 新闻...")
+    items = fetch_news()
+    print(f"     共获取 {len(items)} 条原始新闻\n")
 
-    print("\n🤖 第二步：AI 主编审核")
-    editorial = None
-    if ANTHROPIC_API_KEY:
-        editorial = call_claude_editor(all_news)
-        if editorial:
-            print(f"  ✓ Claude 审核完成 | Breaking: {len(editorial.get('breaking',[]))} | 精选: {len(editorial.get('daily_focus',[]))}")
-    if not editorial:
-        print("  → 使用关键词降级过滤")
-        editorial = fallback_filter(all_news)
+    if not items:
+        print("⚠️  未获取到任何新闻，任务终止")
+        return
 
-    print("\n💰 第三步：获取加密行情")
-    crypto = fetch_crypto()
-    fng    = fetch_fng()
-    if crypto:
-        print(f"  ✓ BTC ${fp(crypto['btc_price'])} | ETH ${fp(crypto['eth_price'])}")
+    print("🤖 Step 2: 调用 Claude API 分析筛选...")
+    briefing = generate_briefing(items)
+    print("     简报生成完毕\n")
 
-    print("\n📨 第四步：发送 Telegram")
-    message = build_message(editorial, crypto, fng)
-    result  = send_telegram(message)
-    if result.get("ok"):
-        print("  ✅ 发送成功！")
-    else:
-        print(f"  ❌ 发送失败：{result}")
-        exit(1)
-    print("=" * 50)
+    print("📤 Step 3: 发送到 Telegram...")
+    ok = send_telegram(briefing, bot_token, chat_id)
+    print(f"\n{'✅ 简报发送成功！' if ok else '❌ 发送失败，请检查配置'}")
+    print(f"{'='*50}\n")
 
 
 if __name__ == "__main__":
