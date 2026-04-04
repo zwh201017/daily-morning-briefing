@@ -1,13 +1,13 @@
 """
 Daily Morning Briefing · 每日科技简报
-云端版本 - 通过 RSS + Claude API 生成简报并推送 Telegram
+云端版本 - 通过 RSS + DeepSeek API 生成简报并推送 Telegram
 """
 
 import os
 import json
 import requests
 import feedparser
-import anthropic
+from openai import OpenAI
 from datetime import datetime, timezone, timedelta
 
 # ─────────────────────────────────────────
@@ -41,14 +41,12 @@ def fetch_news() -> list[dict]:
             feed = feedparser.parse(source["url"], request_headers={"User-Agent": "Mozilla/5.0"})
             count = 0
             for entry in feed.entries[:15]:
-                # 时间过滤
                 published_parsed = entry.get("published_parsed") or entry.get("updated_parsed")
                 if published_parsed:
                     pub_dt = datetime(*published_parsed[:6], tzinfo=timezone.utc)
                     if pub_dt < cutoff:
                         continue
 
-                # 提取摘要（去除 HTML 标签）
                 summary = entry.get("summary", "") or entry.get("description", "")
                 summary = summary[:600].replace("<p>", "").replace("</p>", " ").replace("<br>", " ")
 
@@ -70,10 +68,13 @@ def fetch_news() -> list[dict]:
 
 
 # ─────────────────────────────────────────
-# Step 2+3: 调用 Claude API 分析并生成简报
+# Step 2+3: 调用 DeepSeek API 分析并生成简报
 # ─────────────────────────────────────────
 def generate_briefing(items: list[dict]) -> str:
-    client = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
+    client = OpenAI(
+        api_key=os.environ["DEEPSEEK_API_KEY"],
+        base_url="https://api.deepseek.com",
+    )
 
     today = datetime.now(CST).strftime("%Y年%m月%d日")
     items_json = json.dumps(items, ensure_ascii=False, indent=2)
@@ -135,17 +136,17 @@ def generate_briefing(items: list[dict]) -> str:
 
 ━━━━━━━━━━━━━━━
 📊 今日：紧急X条 | 精选X条 | 过滤X条
-🤖 Claude AI 编辑整理
+🤖 DeepSeek AI 编辑整理
 
 注意：所有外文必须翻译为流畅中文；摘要要有实质内容，不做空洞表述。"""
 
-    response = client.messages.create(
-        model="claude-haiku-4-5-20251001",
-        max_tokens=3000,
+    response = client.chat.completions.create(
+        model="deepseek-chat",
         messages=[{"role": "user", "content": prompt}],
+        max_tokens=3000,
     )
 
-    return response.content[0].text
+    return response.choices[0].message.content
 
 
 # ─────────────────────────────────────────
@@ -169,7 +170,6 @@ def send_telegram(message: str, bot_token: str, chat_id: str) -> bool:
     if len(message) <= MAX_LEN:
         return send_chunk(message)
 
-    # 按行拆分
     chunks, current = [], ""
     for line in message.split("\n"):
         if len(current) + len(line) + 1 > MAX_LEN:
@@ -209,7 +209,7 @@ def main():
         print("⚠️  未获取到任何新闻，任务终止")
         return
 
-    print("🤖 Step 2: 调用 Claude API 分析筛选...")
+    print("🤖 Step 2: 调用 DeepSeek API 分析筛选...")
     briefing = generate_briefing(items)
     print("     简报生成完毕\n")
 
