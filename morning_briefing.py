@@ -140,7 +140,7 @@ def generate_briefing(items: list[dict]) -> str:
 注意：所有外文必须翻译为流畅中文；摘要要有实质内容，不做空洞表述。"""
 
     response = client.messages.create(
-        model="claude-3-5-haiku-20241022",
+        model="claude-haiku-4-5-20251001",
         max_tokens=3000,
         messages=[{"role": "user", "content": prompt}],
     )
